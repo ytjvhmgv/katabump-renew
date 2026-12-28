@@ -204,78 +204,79 @@ def _activate_window():
 #         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
 
 #  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
-
-def read_turnstile_token(sb) -> str:
-    """读取页面当前的 cf-turnstile-response。令牌只由 Turnstile 组件写入。"""
-    try:
-        value = sb.execute_script(
-            """
-            var field = document.querySelector('input[name="cf-turnstile-response"]');
-            return (field && field.value) ? field.value : "";
-            """
-        )
-        return value or ""
-    except Exception:
-        return ""
-
-
-def wait_for_turnstile_token(sb, timeout=20, label="等待") -> str:
-    """实时观察令牌长度。只打印长度，避免把可用令牌写进日志。"""
-    print(f"⏳ {label} cf-turnstile-response ...")
-    last_len = None
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        token = read_turnstile_token(sb)
-        if len(token) != last_len:
-            last_len = len(token)
-            print(f"📡 当前令牌长度: {last_len}")
-        if len(token) > 100:
-            print("✅ Turnstile 已把令牌写入表单")
-            return token
-        time.sleep(0.5)
-    print("❌ 超时，cf-turnstile-response 仍没有有效令牌")
-    return ""
-
-
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
-    if wait_for_turnstile_token(sb, timeout=12, label="先等待自动通过"):
+    time.sleep(2)
+
+    # 检查是否已静默通过
+    if sb.execute_script(_SOLVED_JS):
+        print("✅ 已静默通过")
         return True
 
-    print("🖱️ 没有自动通过，断开调试连接后只点击一次...")
-    _activate_window()
-    try:
-        sb.disconnect()
-    except Exception as e:
-        print(f"⚠️ 断开浏览器调试连接失败: {e}")
-    time.sleep(1)
-    try:
-        sb.uc_gui_click_captcha()
-    except Exception as e:
-        print(f"⚠️ 点击验证框失败: {e}")
-    time.sleep(8)
-    try:
-        sb.reconnect(2)
-    except Exception as e:
-        print(f"⚠️ 重新连接浏览器失败: {e}")
-        return False
-    return bool(wait_for_turnstile_token(sb, timeout=12, label="点击后继续读取"))
+    # 尝试展开 Turnstile（防止被父容器 overflow:hidden 裁剪）
+    for _ in range(3):
+        try: sb.execute_script(_EXPAND_JS)
+        except Exception: pass
+        time.sleep(0.5)
 
+    # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
+    # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
+    for attempt in range(6):
+        if sb.execute_script(_SOLVED_JS):
+            print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
+            return True
 
+        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
+        try:
+            sb.uc_gui_click_captcha()
+        except Exception as e:
+            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+
+        # 等待验证结果（最多 8 秒）
+        for _ in range(16):
+            time.sleep(0.5)
+            if sb.execute_script(_SOLVED_JS):
+                print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
+                return True
+
+        print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
+
+    print("  ❌ Turnstile 6 次均失败")
+    return False
+
+#  账户登录
 def login(sb) -> bool:
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
     sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
-    time.sleep(3)
+    time.sleep(8)
 
-    print("⏳ 等待登录表单...")
+    # 先等待 Cloudflare 验证通过（最多等 30 秒）
+    print("⏳ 等待 Cloudflare 验证通过...")
+    cf_passed = False
+    for i in range(30):
+        page_src = sb.get_page_source() or ""
+        if 'input[type="email"]' in page_src.lower() or 'name="email"' in page_src.lower():
+            cf_passed = True
+            print(f"✅ Cloudflare 验证已通过（{i+1}s）")
+            break
+        time.sleep(1)
+    if not cf_passed:
+        print("⚠️ Cloudflare 验证可能未通过，继续尝试...")
+
     try:
-        sb.wait_for_element("#email", timeout=30)
+        sb.wait_for_element('input[type="email"]', timeout=15)
     except Exception:
-        print("❌ 页面未加载出登录表单")
-        print(f"  当前 URL: {sb.get_current_url()}")
-        print(f"  当前标题: {sb.get_title() or ''}")
-        sb.save_screenshot("login_load_fail.png")
-        return False
+        # 尝试大写选择器作为后备
+        try:
+            sb.wait_for_element('input[type="Email"]', timeout=5)
+        except Exception:
+            print("❌ 页面未加载出登录表单")
+            cur_url = sb.get_current_url()
+            page_title = sb.get_title() or ""
+            print(f"  当前 URL: {cur_url}")
+            print(f"  当前标题: {page_title}")
+            sb.save_screenshot("login_load_fail.png")
+            return False
 
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:
@@ -287,44 +288,54 @@ def login(sb) -> bool:
     except Exception:
         pass
 
-    print("📧 填写邮箱...")
-    sb.type("#email", EMAIL)
-    time.sleep(0.3)
-    print("🔑 填写密码...")
-    sb.type("#password", PASSWORD)
+    print(f"📧 填写邮箱...")
+    js_fill_input(sb, 'input[type="email"]', EMAIL)
     time.sleep(1)
+    
+    print("🔑 填写密码...")
+    js_fill_input(sb, 'input[type="password"]', PASSWORD)
+    time.sleep(3)
 
-    if not handle_turnstile(sb):
-        print("❌ 登录界面没有生成 cf-turnstile-response")
-        sb.save_screenshot("login_turnstile_fail.png")
-        return False
+    # 等待 Turnstile 验证框出现（最多 10 秒）
+    print("⏳ 等待 Turnstile 验证框出现...")
+    ts_found = False
+    for i in range(10):
+        if sb.execute_script(_EXISTS_JS):
+            ts_found = True
+            print(f"✅ 检测到 Turnstile（{i+1}s）")
+            break
+        time.sleep(1)
 
-    token = read_turnstile_token(sb)
-    if len(token) <= 100:
-        print("❌ 提交前令牌已失效或被清空")
-        sb.save_screenshot("login_turnstile_fail.png")
-        return False
+    if ts_found:
+        if not handle_turnstile(sb):
+            print("❌ 登录界面的 Turnstile 验证失败")
+            sb.save_screenshot("login_turnstile_fail.png")
+            return False
+    else:
+        print("ℹ️ 未检测到 Turnstile")
 
-    print(f"🖱️ 提交登录表单（令牌长度 {len(token)}）...")
-    sb.click("#submit")
+    print("🖱️ 敲击回车提交表单...")
+    sb.press_keys('input[type="password"]', '\n')
 
     print("⏳ 等待登录跳转...")
-    for _ in range(15):
+    for _ in range(12):
         time.sleep(1)
-        cur_url = sb.get_current_url().split("?")[0].lower()
+        cur_url = sb.get_current_url().split('?')[0].lower()
         page_title = sb.get_title() or ""
-        if (
-            cur_url.startswith(f"{BASE_URL}/dashboard")
-            or "dashboard" in page_title.lower()
-            or "控制面板" in page_title
-        ):
-            print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
-            return True
+        if cur_url.startswith(f"{BASE_URL}/dashboard") or "Dashboard | KataBump" in page_title.lower():
+            break
 
-    print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+    cur_url = sb.get_current_url().split('?')[0].lower()
+    page_title = sb.get_title() or ""
+    if cur_url.startswith(f"{BASE_URL}/dashboard") or "Dashboard | KataBump" in page_title.lower():
+        print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
+        return True
+        
+    print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
     sb.save_screenshot("login_failed.png")
     return False
 
+# ===== 自动续期流程 =====
 
 def _read_alert(sb):
     """读取页面第一个 Bootstrap alert 的文本，找不到返回空串"""
@@ -599,118 +610,66 @@ def renew_server(sb):
 
 # ===== Cloudflare WARP 网络 =====
 
-def _trace_exit():
-    """读取当前进程出口。1.1.1.1/cdn-cgi/trace 会同时给出 IP 和是否经过 WARP。"""
-    try:
-        text = requests.get("https://1.1.1.1/cdn-cgi/trace", timeout=10).text
-    except Exception as e:
-        return {"error": str(e)}
-    info = {}
-    for line in text.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            info[key] = value.strip()
-    return info
-
-
 def print_exit_ip(sb=None):
-    """优先读取浏览器自己的出口，避免系统请求和 Chrome 看到的地址不同。"""
+    """优先从浏览器读取出口 IP，失败则走系统请求。"""
     if sb is not None:
         try:
-            sb.open("https://1.1.1.1/cdn-cgi/trace")
-            text = sb.get_text("body") or ""
-            info = {}
-            for line in text.splitlines():
-                if "=" in line:
-                    key, value = line.split("=", 1)
-                    info[key.strip()] = value.strip()
-            if info.get("ip"):
-                print(
-                    f"📍 浏览器出口 IP: {info['ip']}  "
-                    f"warp={info.get('warp', '?')}  colo={info.get('colo', '?')}"
-                )
-                return info["ip"]
+            sb.open("https://api.ip.sb/ip")
+            ip = (sb.get_text("body") or "").strip()
+            if ip:
+                print(f"📍  当前出口IP: {ip}")
+                return ip
         except Exception:
             pass
-
-    info = _trace_exit()
-    if info.get("ip"):
-        print(
-            f"📍 系统出口 IP: {info['ip']}  "
-            f"warp={info.get('warp', '?')}  colo={info.get('colo', '?')}"
-        )
-        return info["ip"]
-    print(f"⚠️ 获取出口 IP 失败: {info.get('error', '未知')}")
-    return ""
-
-
-def _prefer_ipv4():
-    """Turnstile 之前看到的是 WARP 的 IPv6。只在 Linux 且显式开启时临时关闭 IPv6。"""
-    if os.environ.get("KATABUMP_IPV4_ONLY", "1") == "0":
-        return False
-    if os.name != "posix" or not shutil.which("sysctl"):
-        print("ℹ️ 当前环境不能关闭 IPv6，浏览器可能仍走 WARP 的 IPv6")
-        return False
-    print("🌐 临时关闭 IPv6，让浏览器和 Turnstile 使用 WARP 的 IPv4...")
-    ok = True
-    for key in ("net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1"):
-        try:
-            subprocess.run(["sudo", "sysctl", "-w", key], check=True, timeout=15)
-        except Exception as e:
-            ok = False
-            print(f"⚠️ 关闭 IPv6 失败: {e}")
-    return ok
+    try:
+        ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
+        print(f"📍  当前出口IP: {ip}")
+        return ip
+    except Exception as e:
+        print(f"⚠️ 获取出口 IP 失败: {e}")
+        return ""
 
 
 def restart_warp():
-    """重新注册 WARP，并确认 trace 里的 IP 确实变了。"""
+    """断开并重新注册 WARP，更换出口 IP（与 Wispbyte 相同做法）。"""
     if not shutil.which("warp-cli"):
-        print("⚠️ 未找到 warp-cli，跳过 WARP 重连")
+        print("⚠️ 未找到 warp-cli，跳过 WARP 重连（本地直连运行时无需此步骤）")
         return False
-    _prefer_ipv4()
     print("🔄 正在重启 WARP 以更换 IP...")
-    old = _trace_exit()
-    old_ip = old.get("ip", "未知")
-    print(f"📍 当前 IP: {old_ip}  warp={old.get('warp', '?')}")
+    try:
+        old_ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
+        print(f"📍 当前 IP: {old_ip}")
+    except Exception:
+        old_ip = "未知"
 
     try:
         subprocess.run(
             ["sudo", "warp-cli", "--accept-tos", "disconnect"],
-            check=False, timeout=30,
+            check=False, timeout=30, capture_output=True,
         )
         time.sleep(3)
         try:
             subprocess.run(
                 ["sudo", "warp-cli", "--accept-tos", "registration", "delete"],
-                check=True, timeout=30,
+                check=True, timeout=30, capture_output=True,
             )
         except subprocess.CalledProcessError:
             print("⚠️ 删除 WARP 注册失败（可能未注册），继续...")
         subprocess.run(
             ["sudo", "warp-cli", "--accept-tos", "registration", "new"],
-            check=True, timeout=30,
+            check=True, timeout=30, capture_output=True,
         )
-        subprocess.run(
-            ["sudo", "warp-cli", "--accept-tos", "mode", "warp"],
-            check=False, timeout=30,
-        )
-        time.sleep(2)
+        time.sleep(3)
         subprocess.run(
             ["sudo", "warp-cli", "--accept-tos", "connect"],
-            check=True, timeout=30,
+            check=True, timeout=30, capture_output=True,
         )
         time.sleep(10)
-        new = _trace_exit()
-        new_ip = new.get("ip", "")
-        print(f"✅ WARP 重连完成，新 IP: {new_ip or '未知'}  warp={new.get('warp', '?')}")
-        if not new_ip or new_ip == old_ip:
-            print("⚠️ trace 中的出口 IP 没有变化")
-            return False
-        if ":" in new_ip:
-            print("⚠️ 新出口仍是 IPv6，Turnstile 可能继续拒绝发放令牌")
+        new_ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
+        print(f"✅ WARP 重连成功，新 IP: {new_ip}")
         return True
     except FileNotFoundError:
-        print("⚠️ 未找到 warp-cli，跳过 WARP 重连")
+        print("⚠️ 未找到 warp-cli，跳过 WARP 重连（本地直连运行时无需此步骤）")
         return False
     except Exception as e:
         print(f"❌ WARP 重连失败: {e}")
@@ -718,14 +677,8 @@ def restart_warp():
 
 
 def run_browser_session():
-    """启动浏览器。系统级 WARP 不需要再给浏览器加代理。"""
+    """启动浏览器，走系统 WARP 出口完成登录和续期。"""
     sb_kwargs = {"uc": True, "headless": False}
-    proxy = (os.environ.get("KATABUMP_PROXY") or "").strip()
-    if proxy:
-        sb_kwargs["proxy"] = proxy
-        print(f"🌐 浏览器使用 KATABUMP_PROXY: {proxy}")
-    else:
-        print("🌐 浏览器跟随系统出口；WARP 处于 warp 模式时不要再设置代理")
     print("🚀 启动浏览器...")
     with SB(**sb_kwargs) as sb:
         print_exit_ip(sb)
@@ -737,16 +690,10 @@ def run_browser_session():
 
 
 def main():
-    if not EMAIL or not PASSWORD:
-        print("❌ 缺少环境变量 KATABUMP_EMAIL 或 KATABUMP_PASSWORD")
-        return
-
     print("#" * 25)
     print("   katabump 自动登录续期")
     print("#" * 25)
-    print("🌐 使用 Cloudflare WARP；登录前必须等到 cf-turnstile-response 写入表单")
-    if shutil.which("warp-cli"):
-        _prefer_ipv4()
+    print("🌐 使用 Cloudflare WARP 网络（系统级，不再使用 sing-box 代理）")
 
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
@@ -762,7 +709,6 @@ def main():
 
     print("\n❌ 多次尝试后仍登录失败，终止后续续期操作。")
     send_tg_message("❌", "登录失败", "未知")
-
 
 if __name__ == "__main__":
     main()
