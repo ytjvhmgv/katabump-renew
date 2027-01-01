@@ -2,7 +2,7 @@ name: Auto-renew-katabump
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30 22 */3 * *' # 每隔3天11:30点(UTC 3:30) 运行
+    - cron: '0 2 * * *' # 每隔3天11:30点(UTC 3:30) 运行
 
 jobs:
   Renew-katabump:
